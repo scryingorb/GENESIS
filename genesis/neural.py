@@ -1,0 +1,264 @@
+"""AI-first artificial life. CPU-only, seeded, bounded and headless-testable.
+
+Brains are inherited recurrent neural controllers, not LLM calls. Selection
+comes exclusively from survival and energy-funded reproduction.
+"""
+from dataclasses import dataclass, asdict
+from collections import Counter
+from math import atan2, cos, sin, tanh, hypot, pi, tau
+import random
+import hashlib
+import json
+
+WIDTH, HEIGHT, DT = 1000, 680, 1 / 20
+N_INPUT, N_HIDDEN, N_OUTPUT = 10, 6, 3
+WEIGHTS = N_HIDDEN * (N_INPUT + 1) + N_OUTPUT * (N_HIDDEN + 1)
+CAP, FOOD_CAP = 220, 420
+
+@dataclass(frozen=True)
+class Recipe:
+    seed: int = 42
+    prey: int = 90
+    predators: int = 8
+    food_rate: int = 22
+    mutation: float = .12
+    pressure: float = 1.0
+    strategy: str = "balanced"
+
+    def __post_init__(self):
+        for name, lo, hi in (("seed",0,2**32-1),("prey",20,160),
+                             ("predators",0,24),("food_rate",8,45)):
+            v = getattr(self, name)
+            if type(v) is not int or not lo <= v <= hi:
+                raise ValueError(f"{name} outside {lo}–{hi}")
+        for name,lo,hi in (("mutation",.02,.30),("pressure",.6,1.5)):
+            v = getattr(self,name)
+            if type(v) not in (int,float) or not lo <= v <= hi:
+                raise ValueError(f"{name} outside {lo}–{hi}")
+        if self.strategy not in ("balanced","cautious","exploratory","efficient"):
+            raise ValueError("Unknown founder strategy")
+
+    @classmethod
+    def parse(cls, value):
+        if not isinstance(value,dict) or set(value) != set(cls.__dataclass_fields__):
+            raise ValueError("Recipe has missing or unknown fields")
+        return cls(**value)
+
+def clamp(x, a, b): return max(a,min(b,x))
+
+@dataclass(frozen=True)
+class Genome:
+    weights: tuple
+    speed: float
+    sense: float
+    size: float
+
+    @classmethod
+    def founder(cls,rng,predator,strategy):
+        # Seed useful instincts without hard-coding movement at runtime.
+        # H0 food/target direction, H1 opponent, H2 wall, H3 food proximity,
+        # H4 energy, H5 memory/exploration. Mutation can change every synapse.
+        blocks = [[0.]*(N_INPUT+1) for _ in range(N_HIDDEN)]
+        blocks[0][0]=2.3
+        blocks[1][2]=2.4 if predator else -2.6
+        blocks[2][4]=2.0
+        blocks[3][1]=1.3; blocks[3][3]=-.5 if not predator else 1.0
+        blocks[4][5]=.8; blocks[4][6]=.6
+        blocks[5][7]=1.1; blocks[5][8]=.5; blocks[5][9]=.5
+        out = [[0.]*(N_HIDDEN+1) for _ in range(N_OUTPUT)]
+        out[0][:]=[1.7,2.0,1.6,0,0,.45,0]
+        out[1][:]=[0,0,0,-.6,-.25,.15,.55]
+        out[2][:]=[0,.3,0,0,0,.7,0]
+        if strategy=="cautious": out[0][1]*=1.45
+        if strategy=="efficient": out[1][-1]=.15
+        if strategy=="exploratory": out[0][5]=1.2
+        weights=tuple(v+rng.uniform(-.18,.18) for block in blocks+out for v in block)
+        return cls(weights,rng.uniform(42,63) if predator else rng.uniform(30,49),
+                   rng.uniform(90,155),rng.uniform(6,8) if predator else rng.uniform(3.5,6.5))
+
+    def child(self,rng,mutation):
+        w=tuple(clamp(v+rng.gauss(0,mutation),-4,4) if rng.random()<.22 else v for v in self.weights)
+        return Genome(w,clamp(self.speed+rng.gauss(0,mutation*12),20,75),
+                      clamp(self.sense+rng.gauss(0,mutation*16),50,170),
+                      clamp(self.size+rng.gauss(0,mutation*2),3,9))
+
+    def activate(self,inputs):
+        def layer(values,offset,count):
+            size=len(values)+1
+            return tuple(tanh(sum(self.weights[offset+i*size+j]*v for j,v in enumerate(values))
+                              +self.weights[offset+i*size+size-1]) for i in range(count))
+        hidden=layer(inputs,0,N_HIDDEN)
+        return hidden,layer(hidden,N_HIDDEN*(N_INPUT+1),N_OUTPUT)
+
+    @property
+    def fingerprint(self):
+        return hashlib.sha256(json.dumps(asdict(self),sort_keys=True).encode()).hexdigest()[:10]
+
+@dataclass
+class Cell:
+    id: int
+    x: float
+    y: float
+    heading: float
+    predator: bool
+    genome: Genome
+    energy: float=92.
+    age: float=0.
+    generation: int=0
+    parent: int=0
+    cooldown: float=0.
+    memory: float=0.
+    hidden: tuple=()
+    output: tuple=()
+    previous_speed: float=0.
+    meals: int=0
+
+@dataclass
+class Food:
+    id: int
+    x: float
+    y: float
+    kind: int
+
+class World:
+    def __init__(self,recipe=Recipe()):
+        self.recipe=recipe; self.rng=random.Random(recipe.seed)
+        self.cells={}; self.food={}; self.next_id=0; self.food_id=0
+        self.tick=0; self.births=0; self.deaths=Counter(); self.catches=0
+        self.credit=0.; self.samples=[]; self.events=[]
+        for predator,count in ((False,recipe.prey),(True,recipe.predators)):
+            for _ in range(count):
+                self.add(predator)
+        for _ in range(240): self.spawn_food()
+        self.sample()
+
+    @property
+    def seconds(self): return self.tick*DT
+
+    def add(self,predator,parent=None):
+        self.next_id+=1
+        g=parent.genome.child(self.rng,self.recipe.mutation) if parent else Genome.founder(self.rng,predator,self.recipe.strategy)
+        x=clamp(parent.x+self.rng.uniform(-18,18),10,WIDTH-10) if parent else self.rng.uniform(20,WIDTH-20)
+        y=clamp(parent.y+self.rng.uniform(-18,18),10,HEIGHT-10) if parent else self.rng.uniform(20,HEIGHT-20)
+        c=Cell(self.next_id,x,y,self.rng.uniform(-pi,pi),predator,g,energy=64. if parent else 92.,
+               generation=parent.generation+1 if parent else 0,parent=parent.id if parent else 0,
+               cooldown=14. if parent else 0.)
+        self.cells[c.id]=c
+        return c
+
+    def spawn_food(self):
+        self.food_id+=1
+        kind=self.food_id%3
+        if sum(f.kind==kind for f in self.food.values())>=FOOD_CAP//3: return
+        # Three spatial food niches; no artificial species targets.
+        cx,cy=((220,210),(770,250),(530,520))[kind]
+        x=clamp(self.rng.gauss(cx,140),8,WIDTH-8); y=clamp(self.rng.gauss(cy,140),8,HEIGHT-8)
+        self.food[self.food_id]=Food(self.food_id,x,y,kind)
+
+    @staticmethod
+    def grid(items):
+        result={}
+        for v in items: result.setdefault((int(v.x//80),int(v.y//80)),[]).append(v)
+        return result
+
+    @staticmethod
+    def nearby(grid,c):
+        radius=c.genome.sense
+        for ix in range(int((c.x-radius)//80),int((c.x+radius)//80)+1):
+            for iy in range(int((c.y-radius)//80),int((c.y+radius)//80)+1):
+                yield from grid.get((ix,iy),())
+
+    def closest(self,grid,c,valid):
+        best=None; dist=c.genome.sense**2
+        for obj in self.nearby(grid,c):
+            if not valid(obj): continue
+            d=(c.x-obj.x)**2+(c.y-obj.y)**2
+            if d<dist or (best is not None and d==dist and obj.id<best.id): best=obj;dist=d
+        return best
+
+    @staticmethod
+    def sense(c,target):
+        if target is None: return 0.,0.
+        d=hypot(target.x-c.x,target.y-c.y)
+        return sin(atan2(target.y-c.y,target.x-c.x)-c.heading),max(0.,1-d/c.genome.sense)
+
+    @staticmethod
+    def efficiency(c,f):
+        return .3+.7/(1+((c.genome.size-(3.7+2.2*f.kind))/1.6)**4)
+
+    def step(self):
+        order=list(self.cells); self.rng.shuffle(order)
+        animal_grid=self.grid(self.cells.values()); food_grid=self.grid(self.food.values())
+        for oid in order:
+            c=self.cells.get(oid)
+            if c is None: continue
+            c.age+=DT;c.cooldown=max(0,c.cooldown-DT)
+            food=None if c.predator else self.closest(food_grid,c,lambda f:f.id in self.food and self.efficiency(c,f)>.46)
+            enemy=self.closest(animal_grid,c,lambda o:o.id in self.cells and o.predator!=c.predator and (not c.predator or c.genome.size>=.82*o.genome.size))
+            fa,fp=self.sense(c,food); ea,ep=self.sense(c,enemy)
+            wall=min(c.x,WIDTH-c.x,c.y,HEIGHT-c.y)
+            wa=sin(atan2(HEIGHT/2-c.y,WIDTH/2-c.x)-c.heading)*max(0,1-wall/75)
+            inputs=(fa,fp,ea,ep,wa,c.energy/170,c.previous_speed/75,c.memory,
+                    sin(c.age*.8+c.id),1. if c.predator else -1.)
+            c.hidden,c.output=c.genome.activate(inputs)
+            turn,effort,memory=c.output
+            c.memory=memory
+            c.heading=(c.heading+turn*4.2*DT+pi)%tau-pi
+            speed=c.genome.speed*(.20+.80*(effort+1)/2)
+            c.previous_speed=speed
+            r=c.genome.size
+            c.x=clamp(c.x+cos(c.heading)*speed*DT,r,WIDTH-r)
+            c.y=clamp(c.y+sin(c.heading)*speed*DT,r,HEIGHT-r)
+            cost=(.46+.20*(r/5)**2+.22*(c.genome.sense/100)**2+.85*(speed/45)**2)
+            c.energy-=cost*(1.55 if c.predator else 1)*self.recipe.pressure*DT
+            if c.energy<=0 or c.age>(165 if c.predator else 115):
+                self.kill(c,"starved" if c.energy<=0 else "age");continue
+            if food is not None and food.id in self.food and hypot(c.x-food.x,c.y-food.y)<=r+4:
+                c.energy=min(170,c.energy+(22+8*food.kind)*self.efficiency(c,food))
+                del self.food[food.id];c.meals+=1
+            if c.predator and enemy is not None and enemy.id in self.cells and c.cooldown<=0 and c.energy<145 and hypot(c.x-enemy.x,c.y-enemy.y)<=r+enemy.genome.size:
+                c.energy=min(170,c.energy+max(0,enemy.energy)*.65+7)
+                c.cooldown=4.;c.meals+=1;self.catches+=1;self.kill(enemy,"caught")
+            if c.energy>=138 and c.cooldown<=0 and c.age>=9 and len(self.cells)<CAP:
+                c.energy-=70;c.cooldown=14 if not c.predator else 26
+                self.add(c.predator,c);self.births+=1
+        self.credit+=self.recipe.food_rate*DT
+        while self.credit>=1:
+            self.spawn_food(); self.credit-=1
+        self.tick+=1
+        if self.tick%20==0:self.sample()
+
+    def kill(self,c,cause):
+        self.deaths[cause]+=1
+        self.cells.pop(c.id,None)
+        self.events.append((self.tick,c.id,cause))
+        self.events=self.events[-200:]
+
+    def sample(self):
+        result=self.metrics()
+        self.samples.append(result)
+        self.samples=self.samples[-3600:]
+
+    def metrics(self):
+        cells=list(self.cells.values()); n=len(cells); p=sum(c.predator for c in cells)
+        return {"tick":self.tick,"seconds":round(self.seconds,2),"prey":n-p,"predators":p,"food":len(self.food),
+                "births":self.births,"deaths":sum(self.deaths.values()),"catches":self.catches,
+                "generation":max((c.generation for c in cells),default=0),
+                "mean_energy":round(sum(c.energy for c in cells)/n,2) if n else 0,
+                "mean_speed":round(sum(c.genome.speed for c in cells)/n,2) if n else 0,
+                "mean_sense":round(sum(c.genome.sense for c in cells)/n,2) if n else 0,
+                "mean_size":round(sum(c.genome.size for c in cells)/n,2) if n else 0,
+                "distinct_brains":len({c.genome.weights for c in cells}),
+                "death_causes":dict(self.deaths)}
+
+    def evidence(self):
+        # Bounded observations only, no local paths, keys or private data.
+        return {"recipe":asdict(self.recipe),"current":self.metrics(),
+                "history":self.samples[-60::5],
+                "brain_samples":[{"id":c.id,"generation":c.generation,"species":"predator" if c.predator else "prey",
+                                  "genome":c.genome.fingerprint,"meals":c.meals} for c in list(self.cells.values())[:8]]}
+
+    def digest(self):
+        state={"recipe":asdict(self.recipe),"metrics":self.metrics(),"cells":[asdict(c) for c in self.cells.values()],
+               "food":[asdict(f) for f in self.food.values()],"rng":self.rng.getstate(),"credit":self.credit}
+        return hashlib.sha256(json.dumps(state,sort_keys=True).encode()).hexdigest()
