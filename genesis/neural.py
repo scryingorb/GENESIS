@@ -65,6 +65,10 @@ class Genome:
     sense: float
     size: float
     fov: float
+    # Heritable lifespan multiplier. Selection must balance living longer
+    # against the rising senescence cost (see step()); it confers no free
+    # survival or escape advantage to either species.
+    longevity: float=1.
 
     @classmethod
     def founder(cls,rng,predator,strategy):
@@ -92,14 +96,16 @@ class Genome:
         weights=tuple(v+rng.uniform(-.18,.18) for block in blocks+out for v in block)
         return cls(weights,rng.uniform(42,63) if predator else rng.uniform(30,49),
                    rng.uniform(90,155),rng.uniform(6,8) if predator else rng.uniform(3.5,6.5),
-                   rng.uniform(1.6,2.0) if predator else rng.uniform(2.5,2.9))
+                   rng.uniform(1.6,2.0) if predator else rng.uniform(2.5,2.9),
+                   rng.uniform(.8,1.2))
 
     def child(self,rng,mutation):
         w=tuple(clamp(v+rng.gauss(0,mutation),-4,4) if rng.random()<.22 else v for v in self.weights)
         return Genome(w,clamp(self.speed+rng.gauss(0,mutation*12),20,75),
                       clamp(self.sense+rng.gauss(0,mutation*16),50,170),
                       clamp(self.size+rng.gauss(0,mutation*2),3,9),
-                      clamp(self.fov+rng.gauss(0,mutation*1.2),.8,2.9))
+                      clamp(self.fov+rng.gauss(0,mutation*1.2),.8,2.9),
+                      clamp(self.longevity+rng.gauss(0,mutation*.3),.55,1.6))
 
     def activate(self,inputs):
         def layer(values,offset,count):
@@ -289,9 +295,14 @@ class World:
                     if dot<0:
                         self.collisions+=1
                         c.heading=atan2(vy-2*dot*ny,vx-2*dot*nx)
-            cost=(.46+.20*(r/5)**2+.22*(c.genome.sense/100)**2+.85*(speed/45)**2+.08*(c.genome.fov/2.)**2)
+            lifespan=(165. if c.predator else 115.)*c.genome.longevity
+            # Senescence: past mid-life, upkeep climbs linearly toward 1.4x.
+            # Longevity genes buy time only by paying rising late-life costs,
+            # so selection must trade lifespan against early reproduction.
+            sen=1.+0.4*max(0.,(c.age/lifespan-.55)/.45)
+            cost=(.46+.20*(r/5)**2+.22*(c.genome.sense/100)**2+.85*(speed/45)**2+.08*(c.genome.fov/2.)**2)*sen
             c.energy-=cost*(1.55 if c.predator else 1)*self.recipe.pressure*DT
-            if c.energy<=0 or c.age>(165 if c.predator else 115):
+            if c.energy<=0 or c.age>lifespan:
                 self.kill(c,"starved" if c.energy<=0 else "age");continue
             if food is not None and food.id in self.food and hypot(c.x-food.x,c.y-food.y)<=r+4:
                 c.energy=min(170,c.energy+(22+8*food.kind)*self.efficiency(c,food))
@@ -334,6 +345,7 @@ class World:
                 "mean_sense":round(sum(c.genome.sense for c in cells)/n,2) if n else 0,
                 "mean_size":round(sum(c.genome.size for c in cells)/n,2) if n else 0,
                 "mean_fov":round(sum(c.genome.fov for c in cells)/n,2) if n else 0,
+                "mean_longevity":round(sum(c.genome.longevity for c in cells)/n,3) if n else 0,
                 "mean_grouping":self._grouping(cells),
                 "distinct_brains":len({c.genome.weights for c in cells}),
                 "death_causes":dict(self.deaths)}

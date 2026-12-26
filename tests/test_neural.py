@@ -121,4 +121,20 @@ class NeuralTests(unittest.TestCase):
         hidden,action=c.genome.activate(tuple([0.]*N_INPUT))
         self.assertEqual((len(hidden),len(action)),(6,3))
 
+    def test_heritable_lifespan(self):
+        # Longevity is a heritable genome trait bounded like the others, and
+        # surfaces as a read-only population metric.
+        rng=random.Random(3)
+        g=Genome.founder(rng,False,"balanced")
+        self.assertGreaterEqual(g.longevity,.8); self.assertLessEqual(g.longevity,1.2)
+        for _ in range(50):
+            k=g.child(rng,.12)
+            self.assertGreaterEqual(k.longevity,.55); self.assertLessEqual(k.longevity,1.6)
+        w=World(Recipe(seed=7))
+        for _ in range(200):w.step()
+        m=w.metrics()
+        self.assertIn("mean_longevity",m)
+        self.assertGreaterEqual(m["mean_longevity"],.55)
+        self.assertLessEqual(m["mean_longevity"],1.6)
+
 if __name__=="__main__":unittest.main()
