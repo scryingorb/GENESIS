@@ -97,4 +97,28 @@ class NeuralTests(unittest.TestCase):
         p.x,p.y,p.heading=500.,340.,0.
         self.assertEqual(w.sees(p,behind,True),0.)
 
+    def test_closest_radius_parameter(self):
+        # closest()/nearby() honour an explicit search radius (many-eyes support).
+        w=World(Recipe(seed=7))
+        c=next(iter(w.cells.values()))
+        class T:pass
+        t=T();t.id=10**9;t.x,t.y=c.x+100.,c.y
+        g=w.grid([t])
+        self.assertIsNone(w.closest(g,c,lambda o:True,radius=50.))
+        self.assertIsNotNone(w.closest(g,c,lambda o:True,radius=150.))
+
+    def test_social_channel_and_grouping_metric(self):
+        # The conspecific channel keeps activation valid at N_INPUT=14, and the
+        # read-only grouping metric is computed without perturbing the world.
+        w=World(Recipe(seed=7))
+        for _ in range(400):w.step()
+        before=w.digest()
+        m=w.metrics()
+        self.assertIn("mean_grouping",m)
+        self.assertGreaterEqual(m["mean_grouping"],0.)
+        self.assertEqual(w.digest(),before)  # observer metric does not mutate state
+        c=next(iter(w.cells.values()))
+        hidden,action=c.genome.activate(tuple([0.]*N_INPUT))
+        self.assertEqual((len(hidden),len(action)),(6,3))
+
 if __name__=="__main__":unittest.main()

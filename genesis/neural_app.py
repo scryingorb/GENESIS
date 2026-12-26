@@ -31,7 +31,8 @@ class Lab:
         self.metrics=tk.Frame(self.left,bg=PANEL,padx=12,pady=10); self.metrics.pack(fill="x",pady=(0,8))
         self.stat={}
         for key,label,color in (("prey","PREY",TEAL),("predators","PREDATORS",RED),("births","BIRTHS",TEXT),
-                                ("generation","GENERATION",GOLD),("distinct_brains","UNIQUE BRAINS",TEAL)):
+                                ("generation","GENERATION",GOLD),("distinct_brains","UNIQUE BRAINS",TEAL),
+                                ("mean_grouping","HERDING",GOLD)):
             card=tk.Frame(self.metrics,bg=PANEL);card.pack(side="left",fill="x",expand=True)
             tk.Label(card,text=label,bg=PANEL,fg=MUTED,font=("Segoe UI",9,"bold")).pack(anchor="w")
             self.stat[key]=tk.Label(card,text="0",bg=PANEL,fg=color,font=("Segoe UI",23,"bold"));self.stat[key].pack(anchor="w")

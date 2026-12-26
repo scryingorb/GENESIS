@@ -11,7 +11,7 @@ import hashlib
 import json
 
 WIDTH, HEIGHT, DT = 1000, 680, 1 / 20
-N_INPUT, N_HIDDEN, N_OUTPUT = 12, 6, 3
+N_INPUT, N_HIDDEN, N_OUTPUT = 14, 6, 3
 WEIGHTS = N_HIDDEN * (N_INPUT + 1) + N_OUTPUT * (N_HIDDEN + 1)
 CAP, FOOD_CAP = 220, 420
 N_OBSTACLES, OBSTACLE_RANGE = 5, 85.
@@ -19,6 +19,12 @@ N_OBSTACLES, OBSTACLE_RANGE = 5, 85.
 # cone are faintly detectable (peripheral motion channel) within fov+PERIPH;
 # beyond that they are blind. Wider cones cost energy.
 PERIPH, PERIPH_SCALE = 1.0, .3
+# Sociality: conspecifics within DILUTION_RADIUS feed the "many eyes" effect that
+# widens a grouped prey's threat detection; the sa/sp inputs carry the nearest
+# conspecific seen inside the foraging cone. DILUTION is the selfish-herd effect:
+# a prey inside a dense group is less profitable to catch (confusion), giving
+# herding a survival benefit that balances the risk of concentrating prey.
+DILUTION_RADIUS, MANY_EYES, DILUTION = 70., .12, .4
 NICHES = ((220,210),(770,250),(530,520))
 
 @dataclass(frozen=True)
@@ -65,7 +71,9 @@ class Genome:
         # Seed useful instincts without hard-coding movement at runtime.
         # H0 food/target direction, H1 opponent, H2 wall+obstacle avoidance,
         # H3 food proximity, H4 energy/speed, H5 memory/exploration.
-        # Inputs: fa fp ea ep wa oa op energy speed memory phase flag.
+        # Inputs: fa fp ea ep wa oa op energy speed memory phase flag sa sp.
+        # The sa/sp conspecific channel carries zero founder weight: herding must
+        # be evolved from the many-eyes benefit, never scripted into the founder.
         # Mutation can change every synapse.
         blocks = [[0.]*(N_INPUT+1) for _ in range(N_HIDDEN)]
         blocks[0][0]=2.3
@@ -187,15 +195,15 @@ class World:
         return result
 
     @staticmethod
-    def nearby(grid,c):
-        radius=c.genome.sense
+    def nearby(grid,c,radius=None):
+        radius=c.genome.sense if radius is None else radius
         for ix in range(int((c.x-radius)//80),int((c.x+radius)//80)+1):
             for iy in range(int((c.y-radius)//80),int((c.y+radius)//80)+1):
                 yield from grid.get((ix,iy),())
 
-    def closest(self,grid,c,valid):
-        best=None; dist=c.genome.sense**2
-        for obj in self.nearby(grid,c):
+    def closest(self,grid,c,valid,radius=None):
+        best=None; dist=(c.genome.sense if radius is None else radius)**2
+        for obj in self.nearby(grid,c,radius):
             if not valid(obj): continue
             d=(c.x-obj.x)**2+(c.y-obj.y)**2
             if d<dist or (best is not None and d==dist and obj.id<best.id): best=obj;dist=d
@@ -238,11 +246,17 @@ class World:
             c=self.cells.get(oid)
             if c is None: continue
             c.age+=DT;c.cooldown=max(0,c.cooldown-DT)
+            # Sociality: conspecifics within DILUTION_RADIUS count as extra eyes;
+            # grouped prey detect threats over a wider radius. The nearest
+            # conspecific inside the foraging cone feeds the sa/sp inputs.
+            k=sum(1 for o in self.nearby(animal_grid,c,DILUTION_RADIUS) if o is not c and o.predator==c.predator)
+            eyes=1.+MANY_EYES*min(k,5) if not c.predator else 1.
             food=None if c.predator else self.closest(food_grid,c,lambda f:f.id in self.food and self.efficiency(c,f)>.46 and self.sees(c,f)>0)
-            enemy=self.closest(animal_grid,c,lambda o:o.id in self.cells and o.predator!=c.predator and (not c.predator or c.genome.size>=.82*o.genome.size) and self.sees(c,o,True)>0)
+            enemy=self.closest(animal_grid,c,lambda o:o.id in self.cells and o.predator!=c.predator and (not c.predator or c.genome.size>=.82*o.genome.size) and self.sees(c,o,True)>0,radius=c.genome.sense*eyes)
+            buddy=self.closest(animal_grid,c,lambda o:o.id in self.cells and o.predator==c.predator and o is not c and self.sees(c,o)>0)
             if food is not None and self.occluded(c,food): food=None
             if enemy is not None and self.occluded(c,enemy): enemy=None
-            fa,fp=self.sense(c,food); ea,ep=self.sense(c,enemy)
+            fa,fp=self.sense(c,food); ea,ep=self.sense(c,enemy); sa,sp=self.sense(c,buddy)
             if enemy is not None: ep*=self.sees(c,enemy,True)
             wall=min(c.x,WIDTH-c.x,c.y,HEIGHT-c.y)
             wa=sin(atan2(HEIGHT/2-c.y,WIDTH/2-c.x)-c.heading)*max(0,1-wall/75)
@@ -255,7 +269,7 @@ class World:
                 oa=sin(atan2(nearest[1]-c.y,nearest[0]-c.x)-c.heading)
                 op=1.-nd/OBSTACLE_RANGE
             inputs=(fa,fp,ea,ep,wa,oa,op,c.energy/170,c.previous_speed/75,c.memory,
-                    sin(c.age*.8+c.id),1. if c.predator else -1.)
+                    sin(c.age*.8+c.id),1. if c.predator else -1.,sa,sp)
             c.hidden,c.output=c.genome.activate(inputs)
             turn,effort,memory=c.output
             c.memory=memory
@@ -283,7 +297,11 @@ class World:
                 c.energy=min(170,c.energy+(22+8*food.kind)*self.efficiency(c,food))
                 del self.food[food.id];c.meals+=1
             if c.predator and enemy is not None and enemy.id in self.cells and c.cooldown<=0 and c.energy<145 and hypot(c.x-enemy.x,c.y-enemy.y)<=r+enemy.genome.size:
-                c.energy=min(170,c.energy+max(0,enemy.energy)*.5+5)
+                # Selfish-herd dilution: a prey surrounded by conspecifics is less
+                # profitable to catch, so dense herds support fewer predators.
+                herd=sum(1 for o in self.nearby(animal_grid,enemy,DILUTION_RADIUS) if not o.predator and o is not enemy)
+                gain=1.-DILUTION*min(herd,4)/4
+                c.energy=min(170,c.energy+(max(0,enemy.energy)*.5+5)*gain)
                 c.cooldown=4.;c.meals+=1;self.catches+=1;self.kill(enemy,"caught")
             if c.energy>=138 and c.cooldown<=0 and c.age>=9 and len(self.cells)<CAP:
                 c.energy-=70;c.cooldown=14. if not c.predator else 30
@@ -316,8 +334,25 @@ class World:
                 "mean_sense":round(sum(c.genome.sense for c in cells)/n,2) if n else 0,
                 "mean_size":round(sum(c.genome.size for c in cells)/n,2) if n else 0,
                 "mean_fov":round(sum(c.genome.fov for c in cells)/n,2) if n else 0,
+                "mean_grouping":self._grouping(cells),
                 "distinct_brains":len({c.genome.weights for c in cells}),
                 "death_causes":dict(self.deaths)}
+
+    def _grouping(self,cells):
+        # Mean nearest-prey distance (any direction), censored at 150px; lower
+        # values mean prey are more tightly herded. Read-only observer metric.
+        preys=[c for c in cells if not c.predator]
+        if not preys: return 0.
+        pg=self.grid(preys)
+        total=0.
+        for c in preys:
+            best=150.**2
+            for o in self.nearby(pg,c,150.):
+                if o is not c:
+                    d=(o.x-c.x)**2+(o.y-c.y)**2
+                    if d<best:best=d
+            total+=best**.5
+        return round(total/len(preys),2)
 
     def evidence(self):
         # Bounded observations only, no local paths, keys or private data.
