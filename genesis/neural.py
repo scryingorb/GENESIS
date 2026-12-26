@@ -217,10 +217,10 @@ class World:
                 c.energy=min(170,c.energy+(22+8*food.kind)*self.efficiency(c,food))
                 del self.food[food.id];c.meals+=1
             if c.predator and enemy is not None and enemy.id in self.cells and c.cooldown<=0 and c.energy<145 and hypot(c.x-enemy.x,c.y-enemy.y)<=r+enemy.genome.size:
-                c.energy=min(170,c.energy+max(0,enemy.energy)*.65+7)
+                c.energy=min(170,c.energy+max(0,enemy.energy)*.5+5)
                 c.cooldown=4.;c.meals+=1;self.catches+=1;self.kill(enemy,"caught")
             if c.energy>=138 and c.cooldown<=0 and c.age>=9 and len(self.cells)<CAP:
-                c.energy-=70;c.cooldown=14 if not c.predator else 26
+                c.energy-=70;c.cooldown=14. if not c.predator else 30
                 self.add(c.predator,c);self.births+=1
         self.credit+=self.recipe.food_rate*DT
         while self.credit>=1:
