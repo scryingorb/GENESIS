@@ -2,7 +2,7 @@ import unittest
 import random
 import json
 from dataclasses import asdict
-from genesis.neural import Genome,World,Recipe,WEIGHTS,CAP,FOOD_CAP,WIDTH,HEIGHT,N_INPUT,N_OBSTACLES
+from genesis.neural import Genome,World,Recipe,WEIGHTS,CAP,FOOD_CAP,WIDTH,HEIGHT,N_INPUT,N_OBSTACLES,PERIPH_SCALE
 from genesis.research_ai import Client,parse_reply
 
 class NeuralTests(unittest.TestCase):
@@ -75,5 +75,26 @@ class NeuralTests(unittest.TestCase):
         for _ in range(1200):w.step()
         rate=w.collisions/max(1,len(w.cells))/60.
         self.assertLess(rate,1.0)
+
+    def test_fov_cone_and_inheritance(self):
+        rng=random.Random(9)
+        prey=Genome.founder(rng,False,"balanced")
+        predator=Genome.founder(rng,True,"balanced")
+        self.assertTrue(2.5<=prey.fov<=2.9 and 1.6<=predator.fov<=2.0)
+        g=prey
+        for _ in range(60):g=g.child(rng,.30)
+        self.assertTrue(.8<=g.fov<=2.9)
+        w=World(Recipe(seed=7))
+        c=next(iter(w.cells.values()))
+        c.x,c.y,c.heading=500.,340.,0.
+        class T:pass
+        front=T();front.x,front.y=560.,340.
+        behind=T();behind.x,behind.y=440.,340.
+        self.assertEqual(w.sees(c,front),1.)
+        self.assertEqual(w.sees(c,behind),0.)
+        self.assertEqual(w.sees(c,behind,True),PERIPH_SCALE)
+        p=next(o for o in w.cells.values() if o.predator)
+        p.x,p.y,p.heading=500.,340.,0.
+        self.assertEqual(w.sees(p,behind,True),0.)
 
 if __name__=="__main__":unittest.main()

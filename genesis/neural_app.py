@@ -161,6 +161,11 @@ class Lab:
             x,y=xy(c.x,c.y);r=max(3,c.genome.size*s);color=RED if c.predator else TEAL
             if c.id==self.selected:
                 canvas.create_oval(x-c.genome.sense*s,y-c.genome.sense*s,x+c.genome.sense*s,y+c.genome.sense*s,outline="#294960",dash=(4,5))
+                rr=c.genome.sense*s;pts=[x,y]
+                for k in range(13):
+                    a=c.heading-c.genome.fov+2*c.genome.fov*k/12
+                    pts.extend((x+cos(a)*rr,y+sin(a)*rr))
+                canvas.create_polygon(*pts,fill="",outline="#294960")
                 canvas.create_oval(x-r-5,y-r-5,x+r+5,y+r+5,outline=TEXT,width=1)
             canvas.create_oval(x-r-2,y-r-2,x+r+2,y+r+2,outline="#3b343c" if c.predator else "#173b3b")
             canvas.create_oval(x-r,y-r,x+r,y+r,fill="#813d43" if c.predator else "#226860",outline=color,width=1)

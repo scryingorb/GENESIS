@@ -15,6 +15,10 @@ N_INPUT, N_HIDDEN, N_OUTPUT = 12, 6, 3
 WEIGHTS = N_HIDDEN * (N_INPUT + 1) + N_OUTPUT * (N_HIDDEN + 1)
 CAP, FOOD_CAP = 220, 420
 N_OBSTACLES, OBSTACLE_RANGE = 5, 85.
+# Field of view: half-angle of the forward foraging cone. Threats outside the
+# cone are faintly detectable (peripheral motion channel) within fov+PERIPH;
+# beyond that they are blind. Wider cones cost energy.
+PERIPH, PERIPH_SCALE = 1.0, .3
 NICHES = ((220,210),(770,250),(530,520))
 
 @dataclass(frozen=True)
@@ -50,10 +54,11 @@ def clamp(x, a, b): return max(a,min(b,x))
 
 @dataclass(frozen=True)
 class Genome:
-    weights: tuple
+    weights: tuple[float,...]
     speed: float
     sense: float
     size: float
+    fov: float
 
     @classmethod
     def founder(cls,rng,predator,strategy):
@@ -78,13 +83,15 @@ class Genome:
         if strategy=="exploratory": out[0][5]=1.2
         weights=tuple(v+rng.uniform(-.18,.18) for block in blocks+out for v in block)
         return cls(weights,rng.uniform(42,63) if predator else rng.uniform(30,49),
-                   rng.uniform(90,155),rng.uniform(6,8) if predator else rng.uniform(3.5,6.5))
+                   rng.uniform(90,155),rng.uniform(6,8) if predator else rng.uniform(3.5,6.5),
+                   rng.uniform(1.6,2.0) if predator else rng.uniform(2.5,2.9))
 
     def child(self,rng,mutation):
         w=tuple(clamp(v+rng.gauss(0,mutation),-4,4) if rng.random()<.22 else v for v in self.weights)
         return Genome(w,clamp(self.speed+rng.gauss(0,mutation*12),20,75),
                       clamp(self.sense+rng.gauss(0,mutation*16),50,170),
-                      clamp(self.size+rng.gauss(0,mutation*2),3,9))
+                      clamp(self.size+rng.gauss(0,mutation*2),3,9),
+                      clamp(self.fov+rng.gauss(0,mutation*1.2),.8,2.9))
 
     def activate(self,inputs):
         def layer(values,offset,count):
@@ -212,6 +219,14 @@ class World:
         d=hypot(target.x-c.x,target.y-c.y)
         return sin(atan2(target.y-c.y,target.x-c.x)-c.heading),max(0.,1-d/c.genome.sense)
 
+    def sees(self,c,target,periph=False):
+        """Directional vision: 1.0 inside the foraging cone, a faint peripheral
+        channel (threats only) behind the cone, 0.0 beyond both."""
+        rel=(atan2(target.y-c.y,target.x-c.x)-c.heading+pi)%tau-pi
+        if abs(rel)<=c.genome.fov:return 1.
+        if periph and abs(rel)<=c.genome.fov+PERIPH:return PERIPH_SCALE
+        return 0.
+
     @staticmethod
     def efficiency(c,f):
         return .3+.7/(1+((c.genome.size-(3.7+2.2*f.kind))/1.6)**4)
@@ -223,11 +238,12 @@ class World:
             c=self.cells.get(oid)
             if c is None: continue
             c.age+=DT;c.cooldown=max(0,c.cooldown-DT)
-            food=None if c.predator else self.closest(food_grid,c,lambda f:f.id in self.food and self.efficiency(c,f)>.46)
-            enemy=self.closest(animal_grid,c,lambda o:o.id in self.cells and o.predator!=c.predator and (not c.predator or c.genome.size>=.82*o.genome.size))
+            food=None if c.predator else self.closest(food_grid,c,lambda f:f.id in self.food and self.efficiency(c,f)>.46 and self.sees(c,f)>0)
+            enemy=self.closest(animal_grid,c,lambda o:o.id in self.cells and o.predator!=c.predator and (not c.predator or c.genome.size>=.82*o.genome.size) and self.sees(c,o,True)>0)
             if food is not None and self.occluded(c,food): food=None
             if enemy is not None and self.occluded(c,enemy): enemy=None
             fa,fp=self.sense(c,food); ea,ep=self.sense(c,enemy)
+            if enemy is not None: ep*=self.sees(c,enemy,True)
             wall=min(c.x,WIDTH-c.x,c.y,HEIGHT-c.y)
             wa=sin(atan2(HEIGHT/2-c.y,WIDTH/2-c.x)-c.heading)*max(0,1-wall/75)
             nearest=None;nd=OBSTACLE_RANGE
@@ -259,7 +275,7 @@ class World:
                     if dot<0:
                         self.collisions+=1
                         c.heading=atan2(vy-2*dot*ny,vx-2*dot*nx)
-            cost=(.46+.20*(r/5)**2+.22*(c.genome.sense/100)**2+.85*(speed/45)**2)
+            cost=(.46+.20*(r/5)**2+.22*(c.genome.sense/100)**2+.85*(speed/45)**2+.08*(c.genome.fov/2.)**2)
             c.energy-=cost*(1.55 if c.predator else 1)*self.recipe.pressure*DT
             if c.energy<=0 or c.age>(165 if c.predator else 115):
                 self.kill(c,"starved" if c.energy<=0 else "age");continue
@@ -299,6 +315,7 @@ class World:
                 "mean_speed":round(sum(c.genome.speed for c in cells)/n,2) if n else 0,
                 "mean_sense":round(sum(c.genome.sense for c in cells)/n,2) if n else 0,
                 "mean_size":round(sum(c.genome.size for c in cells)/n,2) if n else 0,
+                "mean_fov":round(sum(c.genome.fov for c in cells)/n,2) if n else 0,
                 "distinct_brains":len({c.genome.weights for c in cells}),
                 "death_causes":dict(self.deaths)}
 
