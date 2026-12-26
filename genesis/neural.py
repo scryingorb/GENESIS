@@ -11,9 +11,11 @@ import hashlib
 import json
 
 WIDTH, HEIGHT, DT = 1000, 680, 1 / 20
-N_INPUT, N_HIDDEN, N_OUTPUT = 10, 6, 3
+N_INPUT, N_HIDDEN, N_OUTPUT = 12, 6, 3
 WEIGHTS = N_HIDDEN * (N_INPUT + 1) + N_OUTPUT * (N_HIDDEN + 1)
 CAP, FOOD_CAP = 220, 420
+N_OBSTACLES, OBSTACLE_RANGE = 5, 85.
+NICHES = ((220,210),(770,250),(530,520))
 
 @dataclass(frozen=True)
 class Recipe:
@@ -56,15 +58,17 @@ class Genome:
     @classmethod
     def founder(cls,rng,predator,strategy):
         # Seed useful instincts without hard-coding movement at runtime.
-        # H0 food/target direction, H1 opponent, H2 wall, H3 food proximity,
-        # H4 energy, H5 memory/exploration. Mutation can change every synapse.
+        # H0 food/target direction, H1 opponent, H2 wall+obstacle avoidance,
+        # H3 food proximity, H4 energy/speed, H5 memory/exploration.
+        # Inputs: fa fp ea ep wa oa op energy speed memory phase flag.
+        # Mutation can change every synapse.
         blocks = [[0.]*(N_INPUT+1) for _ in range(N_HIDDEN)]
         blocks[0][0]=2.3
         blocks[1][2]=2.4 if predator else -2.6
-        blocks[2][4]=2.0
+        blocks[2][4]=2.0; blocks[2][5]=-1.2
         blocks[3][1]=1.3; blocks[3][3]=-.5 if not predator else 1.0
-        blocks[4][5]=.8; blocks[4][6]=.6
-        blocks[5][7]=1.1; blocks[5][8]=.5; blocks[5][9]=.5
+        blocks[4][7]=.8; blocks[4][8]=.6
+        blocks[5][9]=1.1; blocks[5][10]=.5; blocks[5][11]=.5
         out = [[0.]*(N_HIDDEN+1) for _ in range(N_OUTPUT)]
         out[0][:]=[1.7,2.0,1.6,0,0,.45,0]
         out[1][:]=[0,0,0,-.6,-.25,.15,.55]
@@ -125,10 +129,11 @@ class World:
         self.recipe=recipe; self.rng=random.Random(recipe.seed)
         self.cells={}; self.food={}; self.next_id=0; self.food_id=0
         self.tick=0; self.births=0; self.deaths=Counter(); self.catches=0
-        self.credit=0.; self.samples=[]; self.events=[]
+        self.credit=0.; self.samples=[]; self.events=[]; self.collisions=0
         for predator,count in ((False,recipe.prey),(True,recipe.predators)):
             for _ in range(count):
                 self.add(predator)
+        self.obstacles=self._place_obstacles()
         for _ in range(240): self.spawn_food()
         self.sample()
 
@@ -151,9 +156,22 @@ class World:
         kind=self.food_id%3
         if sum(f.kind==kind for f in self.food.values())>=FOOD_CAP//3: return
         # Three spatial food niches; no artificial species targets.
-        cx,cy=((220,210),(770,250),(530,520))[kind]
+        cx,cy=NICHES[kind]
         x=clamp(self.rng.gauss(cx,140),8,WIDTH-8); y=clamp(self.rng.gauss(cy,140),8,HEIGHT-8)
         self.food[self.food_id]=Food(self.food_id,x,y,kind)
+
+    def _place_obstacles(self):
+        # Seeded static rock fields: navigation challenges and physical refuges.
+        obstacles=[]
+        for _ in range(N_OBSTACLES):
+            for _ in range(300):
+                radius=self.rng.uniform(14,30)
+                x=self.rng.uniform(radius+50,WIDTH-radius-50)
+                y=self.rng.uniform(radius+50,HEIGHT-radius-50)
+                if any(hypot(x-cx,y-cy)<radius+70 for cx,cy in NICHES):continue
+                if any(hypot(x-ox,y-oy)<radius+orad+34 for ox,oy,orad in obstacles):continue
+                obstacles.append((x,y,radius));break
+        return obstacles
 
     @staticmethod
     def grid(items):
@@ -176,6 +194,18 @@ class World:
             if d<dist or (best is not None and d==dist and obj.id<best.id): best=obj;dist=d
         return best
 
+    def occluded(self,c,target):
+        # Line of sight: a target hidden behind a rock is not sensed.
+        ax,ay=c.x,c.y;dx,dy=target.x-ax,target.y-ay
+        ll=dx*dx+dy*dy
+        if ll<1e-12:return False
+        for ox,oy,orad in self.obstacles:
+            t=((ox-ax)*dx+(oy-ay)*dy)/ll
+            if t<=0. or t>=1.:continue
+            px,py=ax+t*dx-ox,ay+t*dy-oy
+            if px*px+py*py<orad*orad:return True
+        return False
+
     @staticmethod
     def sense(c,target):
         if target is None: return 0.,0.
@@ -195,10 +225,20 @@ class World:
             c.age+=DT;c.cooldown=max(0,c.cooldown-DT)
             food=None if c.predator else self.closest(food_grid,c,lambda f:f.id in self.food and self.efficiency(c,f)>.46)
             enemy=self.closest(animal_grid,c,lambda o:o.id in self.cells and o.predator!=c.predator and (not c.predator or c.genome.size>=.82*o.genome.size))
+            if food is not None and self.occluded(c,food): food=None
+            if enemy is not None and self.occluded(c,enemy): enemy=None
             fa,fp=self.sense(c,food); ea,ep=self.sense(c,enemy)
             wall=min(c.x,WIDTH-c.x,c.y,HEIGHT-c.y)
             wa=sin(atan2(HEIGHT/2-c.y,WIDTH/2-c.x)-c.heading)*max(0,1-wall/75)
-            inputs=(fa,fp,ea,ep,wa,c.energy/170,c.previous_speed/75,c.memory,
+            nearest=None;nd=OBSTACLE_RANGE
+            for ox,oy,orad in self.obstacles:
+                edge=hypot(c.x-ox,c.y-oy)-orad
+                if edge<nd:nd=edge;nearest=(ox,oy)
+            if nearest is None:oa=op=0.
+            else:
+                oa=sin(atan2(nearest[1]-c.y,nearest[0]-c.x)-c.heading)
+                op=1.-nd/OBSTACLE_RANGE
+            inputs=(fa,fp,ea,ep,wa,oa,op,c.energy/170,c.previous_speed/75,c.memory,
                     sin(c.age*.8+c.id),1. if c.predator else -1.)
             c.hidden,c.output=c.genome.activate(inputs)
             turn,effort,memory=c.output
@@ -209,6 +249,16 @@ class World:
             r=c.genome.size
             c.x=clamp(c.x+cos(c.heading)*speed*DT,r,WIDTH-r)
             c.y=clamp(c.y+sin(c.heading)*speed*DT,r,HEIGHT-r)
+            for ox,oy,orad in self.obstacles:
+                dx,dy=c.x-ox,c.y-oy;dd=hypot(dx,dy);lim=orad+r
+                if dd<lim:
+                    if dd<1e-9:dx,dy,dd=1.,0.,1e-9
+                    nx,ny=dx/dd,dy/dd
+                    c.x,c.y=ox+nx*lim,oy+ny*lim
+                    vx,vy=cos(c.heading),sin(c.heading);dot=vx*nx+vy*ny
+                    if dot<0:
+                        self.collisions+=1
+                        c.heading=atan2(vy-2*dot*ny,vx-2*dot*nx)
             cost=(.46+.20*(r/5)**2+.22*(c.genome.sense/100)**2+.85*(speed/45)**2)
             c.energy-=cost*(1.55 if c.predator else 1)*self.recipe.pressure*DT
             if c.energy<=0 or c.age>(165 if c.predator else 115):
@@ -243,6 +293,7 @@ class World:
         cells=list(self.cells.values()); n=len(cells); p=sum(c.predator for c in cells)
         return {"tick":self.tick,"seconds":round(self.seconds,2),"prey":n-p,"predators":p,"food":len(self.food),
                 "births":self.births,"deaths":sum(self.deaths.values()),"catches":self.catches,
+                "collisions":self.collisions,
                 "generation":max((c.generation for c in cells),default=0),
                 "mean_energy":round(sum(c.energy for c in cells)/n,2) if n else 0,
                 "mean_speed":round(sum(c.genome.speed for c in cells)/n,2) if n else 0,
@@ -260,5 +311,6 @@ class World:
 
     def digest(self):
         state={"recipe":asdict(self.recipe),"metrics":self.metrics(),"cells":[asdict(c) for c in self.cells.values()],
-               "food":[asdict(f) for f in self.food.values()],"rng":self.rng.getstate(),"credit":self.credit}
+               "food":[asdict(f) for f in self.food.values()],"rng":self.rng.getstate(),"credit":self.credit,
+               "obstacles":self.obstacles,"collisions":self.collisions}
         return hashlib.sha256(json.dumps(state,sort_keys=True).encode()).hexdigest()

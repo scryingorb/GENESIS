@@ -7,7 +7,7 @@ import queue
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox
-from .neural import World, Recipe, WIDTH, HEIGHT, CAP, N_INPUT, N_HIDDEN, N_OUTPUT
+from .neural import World, Recipe, WIDTH, HEIGHT, CAP, N_INPUT, N_HIDDEN, N_OUTPUT, NICHES
 from .research_ai import Client
 
 BG="#090e18"; PANEL="#101a29"; GRID="#19283b"; TEXT="#ebf3fc"
@@ -150,8 +150,10 @@ class Lab:
             x1,y1=xy(x,0);x2,y2=xy(x,HEIGHT);canvas.create_line(x1,y1,x2,y2,fill="#132033")
         for y in range(0,int(HEIGHT)+1,80):
             x1,y1=xy(0,y);x2,y2=xy(WIDTH,y);canvas.create_line(x1,y1,x2,y2,fill="#132033")
-        for x,y,r in ((220,210,110),(770,250,110),(530,520,110)):
-            x,y=xy(x,y);rr=r*s;canvas.create_oval(x-rr,y-rr,x+rr,y+rr,outline="#222e3b",dash=(3,6))
+        for ox,oy,orad in self.world.obstacles:
+            x,y=xy(ox,oy);rr=orad*s;canvas.create_oval(x-rr,y-rr,x+rr,y+rr,fill="#1c2a3a",outline="#31465c")
+        for x,y in NICHES:
+            x,y=xy(x,y);rr=110*s;canvas.create_oval(x-rr,y-rr,x+rr,y+rr,outline="#222e3b",dash=(3,6))
         for f in self.world.food.values():
             x,y=xy(f.x,f.y);r=max(1,(1.2+f.kind*.8)*s);canvas.create_oval(x-r,y-r,x+r,y+r,fill=GOLD,outline="")
         from math import cos,sin
@@ -183,7 +185,8 @@ class Lab:
         if c is None:
             self.inspector.configure(text="Click a living creature to inspect its brain.");return
         self.inspector.configure(text=f"#{c.id}  {'Predator' if c.predator else 'Prey'}   /   Gen {c.generation}\nEnergy {c.energy:.0f}   ·   Meals {c.meals}   ·   Parent {c.parent or 'founder'}\nGenome {c.genome.fingerprint}   ·   Memory {c.memory:+.2f}")
-        cols=[[(20,10+11*i) for i in range(N_INPUT)],[(140,14+18*i) for i in range(N_HIDDEN)],[(258,22+36*i) for i in range(N_OUTPUT)]]
+        gap=min(11,124//max(1,N_INPUT))
+        cols=[[(20,10+gap*i) for i in range(N_INPUT)],[(140,14+18*i) for i in range(N_HIDDEN)],[(258,22+36*i) for i in range(N_OUTPUT)]]
         for layer in range(2):
             start=0 if layer==0 else N_HIDDEN*(N_INPUT+1);size=len(cols[layer])+1
             for j,(x2,y2) in enumerate(cols[layer+1]):

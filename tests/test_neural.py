@@ -2,7 +2,7 @@ import unittest
 import random
 import json
 from dataclasses import asdict
-from genesis.neural import Genome,World,Recipe,WEIGHTS,CAP,FOOD_CAP,WIDTH,HEIGHT
+from genesis.neural import Genome,World,Recipe,WEIGHTS,CAP,FOOD_CAP,WIDTH,HEIGHT,N_INPUT,N_OBSTACLES
 from genesis.research_ai import Client,parse_reply
 
 class NeuralTests(unittest.TestCase):
@@ -13,9 +13,9 @@ class NeuralTests(unittest.TestCase):
         self.assertEqual(len(parent.weights),WEIGHTS)
         self.assertNotEqual(parent.weights,child.weights)
         self.assertTrue(any(a==b for a,b in zip(parent.weights,child.weights)))
-        hidden,action=parent.activate((0,)*10)
+        hidden,action=parent.activate((0,)*N_INPUT)
         self.assertEqual((len(hidden),len(action)),(6,3))
-        self.assertNotEqual(action,parent.activate((1,)*10)[1])
+        self.assertNotEqual(action,parent.activate((1,)*N_INPUT)[1])
 
     def test_seed_exact_replay(self):
         a,b=World(),World()
@@ -57,5 +57,23 @@ class NeuralTests(unittest.TestCase):
         with self.assertRaises(ValueError):parse_reply(json.dumps(dict(data,command="shell")))
         data["recipe"]["prey"]=999
         with self.assertRaises(ValueError):parse_reply(json.dumps(data))
+
+    def test_obstacle_field_and_line_of_sight(self):
+        w=World(Recipe(seed=7))
+        self.assertEqual(len(w.obstacles),N_OBSTACLES)
+        ox,oy,orad=w.obstacles[0]
+        c=next(iter(w.cells.values()))
+        c.x,c.y=ox-orad-40.,oy
+        class Target:pass
+        t=Target();t.x,t.y=ox+orad+40.,oy
+        self.assertTrue(w.occluded(c,t))
+        t.x,t.y=ox,oy-orad-40.
+        self.assertFalse(w.occluded(c,t))
+
+    def test_obstacle_collision_rate_bounded(self):
+        w=World(Recipe(seed=7))
+        for _ in range(1200):w.step()
+        rate=w.collisions/max(1,len(w.cells))/60.
+        self.assertLess(rate,1.0)
 
 if __name__=="__main__":unittest.main()
