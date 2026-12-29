@@ -25,6 +25,10 @@ PERIPH, PERIPH_SCALE = 1.0, .3
 # a prey inside a dense group is less profitable to catch (confusion), giving
 # herding a survival benefit that balances the risk of concentrating prey.
 DILUTION_RADIUS, MANY_EYES, DILUTION = 70., .12, .4
+# The same five neighbors that improve vigilance also compete for food.
+MAX_NEIGHBORS = 5
+REARING_ENERGY_PER_NEIGHBOR, RECOVERY_SECONDS_PER_NEIGHBOR = 6, 3
+HUNTER_INTERFERENCE = .4
 NICHES = ((220,210),(770,250),(530,520))
 
 @dataclass(frozen=True)
@@ -207,6 +211,13 @@ class World:
             for iy in range(int((c.y-radius)//80),int((c.y+radius)//80)+1):
                 yield from grid.get((ix,iy),())
 
+    def peer_count(self,grid,c):
+        """Count live conspecifics within the radius, excluding the focal cell."""
+        radius2=DILUTION_RADIUS**2
+        return sum(1 for o in self.nearby(grid,c,DILUTION_RADIUS)
+                   if o is not c and o.predator==c.predator and o.id in self.cells
+                   and (o.x-c.x)**2+(o.y-c.y)**2<=radius2)
+
     def closest(self,grid,c,valid,radius=None):
         best=None; dist=(c.genome.sense if radius is None else radius)**2
         for obj in self.nearby(grid,c,radius):
@@ -255,8 +266,8 @@ class World:
             # Sociality: conspecifics within DILUTION_RADIUS count as extra eyes;
             # grouped prey detect threats over a wider radius. The nearest
             # conspecific inside the foraging cone feeds the sa/sp inputs.
-            k=sum(1 for o in self.nearby(animal_grid,c,DILUTION_RADIUS) if o is not c and o.predator==c.predator)
-            eyes=1.+MANY_EYES*min(k,5) if not c.predator else 1.
+            neighbors=0 if c.predator else min(self.peer_count(animal_grid,c),MAX_NEIGHBORS)
+            eyes=1.+MANY_EYES*neighbors
             food=None if c.predator else self.closest(food_grid,c,lambda f:f.id in self.food and self.efficiency(c,f)>.46 and self.sees(c,f)>0)
             enemy=self.closest(animal_grid,c,lambda o:o.id in self.cells and o.predator!=c.predator and (not c.predator or c.genome.size>=.82*o.genome.size) and self.sees(c,o,True)>0,radius=c.genome.sense*eyes)
             buddy=self.closest(animal_grid,c,lambda o:o.id in self.cells and o.predator==c.predator and o is not c and self.sees(c,o)>0)
@@ -310,12 +321,19 @@ class World:
             if c.predator and enemy is not None and enemy.id in self.cells and c.cooldown<=0 and c.energy<145 and hypot(c.x-enemy.x,c.y-enemy.y)<=r+enemy.genome.size:
                 # Selfish-herd dilution: a prey surrounded by conspecifics is less
                 # profitable to catch, so dense herds support fewer predators.
-                herd=sum(1 for o in self.nearby(animal_grid,enemy,DILUTION_RADIUS) if not o.predator and o is not enemy)
-                gain=1.-DILUTION*min(herd,4)/4
+                herd=self.peer_count(animal_grid,enemy)
+                # Interference from competing hunters reduces the usable meal.
+                rivals=self.peer_count(animal_grid,c)
+                gain=(1.-DILUTION*min(herd,4)/4)/(1.+HUNTER_INTERFERENCE*rivals)
                 c.energy=min(170,c.energy+(max(0,enemy.energy)*.5+5)*gain)
-                c.cooldown=4.;c.meals+=1;self.catches+=1;self.kill(enemy,"caught")
-            if c.energy>=138 and c.cooldown<=0 and c.age>=9 and len(self.cells)<CAP:
-                c.energy-=70;c.cooldown=14. if not c.predator else 30
+                c.cooldown=5.
+                c.meals+=1;self.catches+=1;self.kill(enemy,"caught")
+            # Keep 68 energy after funding the child (64) and overhead (6).
+            # Local competition adds rearing costs and recovery time for prey.
+            birth_cost=70+REARING_ENERGY_PER_NEIGHBOR*neighbors
+            if c.energy>=68+birth_cost and c.cooldown<=0 and c.age>=9 and len(self.cells)<CAP:
+                c.energy-=birth_cost
+                c.cooldown=30. if c.predator else 14.+RECOVERY_SECONDS_PER_NEIGHBOR*neighbors
                 self.add(c.predator,c);self.births+=1
         self.credit+=self.recipe.food_rate*DT
         while self.credit>=1:

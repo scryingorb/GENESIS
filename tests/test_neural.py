@@ -2,7 +2,10 @@ import unittest
 import random
 import json
 from dataclasses import asdict
-from genesis.neural import Genome,World,Recipe,WEIGHTS,CAP,FOOD_CAP,WIDTH,HEIGHT,N_INPUT,N_OBSTACLES,PERIPH_SCALE
+from genesis.neural import (
+    Genome, World, Recipe, WEIGHTS, CAP, FOOD_CAP, WIDTH, HEIGHT, N_INPUT,
+    N_OBSTACLES, PERIPH_SCALE, DILUTION_RADIUS,
+)
 from genesis.research_ai import Client,parse_reply
 
 class NeuralTests(unittest.TestCase):
@@ -106,6 +109,74 @@ class NeuralTests(unittest.TestCase):
         g=w.grid([t])
         self.assertIsNone(w.closest(g,c,lambda o:True,radius=50.))
         self.assertIsNotNone(w.closest(g,c,lambda o:True,radius=150.))
+
+    def test_local_herd_excludes_distant_and_removed_prey(self):
+        w=World()
+        focal,near,far,gone=list(w.cells.values())[:4]
+        predator=next(c for c in w.cells.values() if c.predator)
+        for c in (focal,near,far,gone,predator):
+            c.x,c.y=400.,320.
+        near.x+=DILUTION_RADIUS
+        far.x+=DILUTION_RADIUS+1  # Still in the same grid bucket as near.
+        grid=w.grid([focal,near,far,gone,predator])
+        w.kill(gone,"caught")
+        self.assertEqual(w.peer_count(grid,focal),1)
+
+    def test_crowding_delays_prey_birth_without_charging_for_a_blocked_birth(self):
+        w=World(Recipe(prey=20,predators=0))
+        w.obstacles=[]
+        w.food.clear()
+        parent,*others=w.cells.values()
+        parent.x,parent.y,parent.age,parent.energy=400.,320.,10.,145.
+        for other in others:
+            other.x,other.y=410.,320.
+        w.step()
+        self.assertEqual(w.births,0)
+        self.assertGreater(parent.energy,144.)
+        self.assertEqual(parent.cooldown,0.)
+        for other in others:
+            other.x=700.
+        w.step()
+        self.assertEqual(w.births,1)
+        self.assertTrue(74.<parent.energy<75.)
+        self.assertEqual(parent.cooldown,14.)
+
+    def test_crowding_cost_and_recovery_are_bounded_and_parent_funded(self):
+        for count,cost,recovery in ((1,76,17),(5,100,29),(19,100,29)):
+            with self.subTest(neighbors=count):
+                w=World(Recipe(prey=20,predators=0))
+                w.obstacles=[]
+                w.food.clear()
+                parent,*others=w.cells.values()
+                parent.x,parent.y,parent.age,parent.energy=400.,320.,10.,170.
+                for i,other in enumerate(others):
+                    other.x,other.y=(410. if i<count else 700.),320.
+                w.step()
+                self.assertEqual(w.births,1)
+                child=w.cells[w.next_id]
+                self.assertEqual((child.parent,child.energy),(parent.id,64.))
+                # Normal movement and upkeep are also paid on this tick.
+                self.assertTrue(169.-cost<parent.energy<170.-cost)
+                self.assertEqual(parent.cooldown,recovery)
+
+    def test_nearby_rival_reduces_yield_of_a_single_catch(self):
+        def meal(distance):
+            w=World(Recipe(prey=20,predators=2))
+            w.food.clear()
+            w.obstacles=[]
+            prey,*others,hunter,rival=w.cells.values()
+            for c in others:
+                c.x,c.y=800.,550.
+            hunter.x,hunter.y,hunter.heading=400.,320.,0.
+            prey.x,prey.y,prey.heading=405.,320.,0.
+            rival.x,rival.y=400.,320.+distance
+            w.step()
+            self.assertEqual((w.catches,hunter.meals,rival.meals),(1,1,0))
+            self.assertNotIn(prey.id,w.cells)
+            self.assertEqual(hunter.cooldown,5.)
+            return hunter.energy
+
+        self.assertGreater(meal(DILUTION_RADIUS+10)-meal(DILUTION_RADIUS-10),10.)
 
     def test_social_channel_and_grouping_metric(self):
         # The conspecific channel keeps activation valid at N_INPUT=14, and the
